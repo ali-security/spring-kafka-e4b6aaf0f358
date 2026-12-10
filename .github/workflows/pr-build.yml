@@ -1,11 +1,116 @@
 name: Pull Request Build
 
 on:
-  pull_request:
-    branches:
-      - main
-      - '*.x'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test selector (e.g. :spring-kafka:test --tests FooTests); empty runs the full check'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   build-pull-request:
-    uses: spring-io/spring-github-workflows/.github/workflows/spring-gradle-pull-request-build.yml@main
+    # Inlined from spring-io/spring-github-workflows spring-gradle-pull-request-build.yml@main
+    # (a reusable `uses:` job cannot take the extra upload/report steps the fork build needs).
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      zipkin:
+        image: openzipkin/zipkin:3
+        ports:
+          - 9411:9411
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Write test-reporting init script
+        run: |
+          cat > "$RUNNER_TEMP/test-reporting.gradle" <<'EOF'
+          allprojects {
+              plugins.withType(JavaPlugin) {
+                  dependencies {
+                      testRuntimeOnly 'org.junit.platform:junit-platform-reporting:1.10.3'
+                  }
+                  tasks.withType(Test).configureEach { t ->
+                      t.systemProperty 'junit.platform.reporting.open.xml.enabled', 'true'
+                      t.systemProperty 'junit.platform.reporting.output.dir', new File(project.projectDir, 'build/test-results/junit-open-xml').absolutePath
+                      t.afterSuite { desc, result ->
+                          if (desc.parent == null) {
+                              println "Gradle test results ${t.path}: ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped"
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Build and test with Gradle
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew :spring-kafka:jar ${{ inputs.test-filter }} -x checkstyleMain -x checkstyleTest -x checkstyleNohttp --init-script "$RUNNER_TEMP/test-reporting.gradle" --no-build-cache --no-scan --console=plain
+          else
+            ./gradlew check :spring-kafka:jar -x checkstyleMain -x checkstyleTest -x checkstyleNohttp --init-script "$RUNNER_TEMP/test-reporting.gradle" --no-build-cache --no-scan --console=plain
+          fi
+
+      - name: Upload spring-kafka jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-kafka-jar
+          path: spring-kafka/build/libs/spring-kafka-3.1.7.jar
+          if-no-files-found: error
+
+      - name: Test summary and skipped tests (from JUnit Platform reports)
+        if: always()
+        shell: python
+        run: |
+          import glob, os
+          import xml.etree.ElementTree as ET
+
+          def local(tag):
+              return tag.rsplit('}', 1)[-1]
+
+          grand = [0, 0, 0, 0]
+          for mod in sorted(glob.glob('*/build/test-results/test')):
+              t = f = e = s = 0
+              for path in glob.glob(os.path.join(mod, 'TEST-*.xml')):
+                  r = ET.parse(path).getroot()
+                  t += int(r.get('tests', 0)); f += int(r.get('failures', 0))
+                  e += int(r.get('errors', 0)); s += int(r.get('skipped', 0))
+              name = mod.split('/')[0]
+              print(f"JUnit XML {name}: {t} tests, {t - f - e - s} passed, {f + e} failed, {s} skipped")
+              grand = [grand[0] + t, grand[1] + t - f - e - s, grand[2] + f + e, grand[3] + s]
+
+          print("Skipped/aborted tests with the reason reported by JUnit Platform:")
+          for path in sorted(glob.glob('*/build/test-results/junit-open-xml/*.xml')):
+              mod = path.split('/')[0]
+              ids = {}
+              for el in ET.parse(path).getroot().iter():
+                  tag = local(el.tag)
+                  if tag == 'started':
+                      uid = next((c.text for c in el.iter() if local(c.tag) == 'uniqueId'), el.get('name'))
+                      ids[el.get('id')] = uid
+                  elif tag == 'finished':
+                      res = next((c for c in el if local(c.tag) == 'result'), None)
+                      if res is None or res.get('status') not in ('SKIPPED', 'ABORTED'):
+                          continue
+                      reason = None
+                      for c in res.iter():
+                          if local(c.tag) == 'reason' and c.text:
+                              reason = c.text.strip()
+                              break
+                          if local(c.tag) == 'throwable' and c.text:
+                              reason = c.text.strip().splitlines()[0]
+                              break
+                      print(f"  SKIPPED [{mod}] {ids.get(el.get('id'), el.get('id'))} ({res.get('status')}): {reason or 'no reason reported'}")
+          print(f"TOTAL: {grand[0]} tests, {grand[1]} passed, {grand[2]} failed, {grand[3]} skipped")

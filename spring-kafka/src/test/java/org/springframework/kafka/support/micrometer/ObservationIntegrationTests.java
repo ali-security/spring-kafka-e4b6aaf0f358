@@ -60,6 +60,14 @@ import io.micrometer.tracing.test.simple.SpansAssert;
  */
 public class ObservationIntegrationTests extends SampleTestRunner {
 
+	// sealed build: the WAVEFRONT_* setups report to the Tanzu Observability (Wavefront) SaaS and need
+	// a Wavefront API token; run every in-memory and Zipkin setup.
+	@Override
+	public TracingSetup[] getTracingSetup() {
+		return new TracingSetup[] { TracingSetup.IN_MEMORY_OTEL, TracingSetup.IN_MEMORY_BRAVE,
+				TracingSetup.ZIPKIN_OTEL, TracingSetup.ZIPKIN_BRAVE };
+	}
+
 	@SuppressWarnings("unchecked")
 	@Override
 	public SampleTestRunnerConsumer yourCode() {
