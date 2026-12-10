@@ -357,6 +357,86 @@ public class DefaultKafkaHeaderMapperTests {
 		assertThat(STATIC_INIT_TARGET_INITIALIZED).isFalse();
 	}
 
+	@Test
+	void memoryAllocatingTypesAreNeverTrusted() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		assertThat(mapper.trusted("org.springframework.util.ResizableByteArrayOutputStream")).isFalse();
+		assertThat(mapper.trusted("org.springframework.util.ConcurrentReferenceHashMap")).isFalse();
+		assertThat(mapper.trusted("[Lorg.springframework.util.ResizableByteArrayOutputStream;")).isFalse();
+		assertThat(mapper.trusted("org.springframework.util.LinkedMultiValueMap")).isTrue();
+		mapper.addTrustedPackages("*");
+		assertThat(mapper.trusted("org.springframework.util.ResizableByteArrayOutputStream")).isFalse();
+		assertThat(mapper.trusted("org.springframework.util.ConcurrentReferenceHashMap")).isFalse();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "org.springframework.util.ResizableByteArrayOutputStream",
+			"org.springframework.util.ConcurrentReferenceHashMap" })
+	void memoryAllocatingTypeHeadersAreNeverTrusted(String type) {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(capacityHeaders(type, "2147483647"), headers);
+		assertThat(headers.get("buffer")).isInstanceOf(NonTrustedHeaderType.class);
+		assertThat(((NonTrustedHeaderType) headers.get("buffer")).getUntrustedType()).isEqualTo(type);
+		headers = new HashMap<>();
+		mapper.toHeaders(capacityHeaders(type, "\"2147483647\""), headers);
+		assertThat(headers.get("buffer")).isInstanceOf(NonTrustedHeaderType.class);
+	}
+
+	@Test
+	void memoryAllocatingTypesNotTrustedEvenWithWildcard() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		mapper.addTrustedPackages("*");
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(capacityHeaders("org.springframework.util.ResizableByteArrayOutputStream", "2147483647"),
+				headers);
+		assertThat(headers.get("buffer")).isInstanceOf(NonTrustedHeaderType.class);
+	}
+
+	@Test
+	void memoryAllocatingArrayTypesAreNeverTrusted() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(capacityHeaders("[Lorg.springframework.util.ResizableByteArrayOutputStream;",
+				"[2147483647]"), headers);
+		assertThat(headers.get("buffer")).isInstanceOf(NonTrustedHeaderType.class);
+	}
+
+	@Test
+	void propagatedMemoryAllocatingTypeIsNeverTrusted() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		mapper.addTrustedPackages("*");
+		String propagated = "{\"headerValue\":\"MjE0NzQ4MzY0Nw==\",\"untrustedType\":"
+				+ "\"org.springframework.util.ResizableByteArrayOutputStream\"}";
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(capacityHeaders(NonTrustedHeaderType.class.getName(), propagated), headers);
+		assertThat(headers.get("buffer")).isInstanceOf(NonTrustedHeaderType.class);
+		assertThat(((NonTrustedHeaderType) headers.get("buffer")).getUntrustedType())
+				.isEqualTo("org.springframework.util.ResizableByteArrayOutputStream");
+	}
+
+	@Test
+	void propagatedMemoryAllocatingTypeWithSmallCapacityIsNeverTrusted() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		mapper.addTrustedPackages("*");
+		// "MTAyNA==" is the base64 encoding of "1024", a capacity small enough to be allocated
+		String propagated = "{\"headerValue\":\"MTAyNA==\",\"untrustedType\":"
+				+ "\"org.springframework.util.ResizableByteArrayOutputStream\"}";
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(capacityHeaders(NonTrustedHeaderType.class.getName(), propagated), headers);
+		assertThat(headers.get("buffer")).isInstanceOf(NonTrustedHeaderType.class);
+		assertThat(((NonTrustedHeaderType) headers.get("buffer")).getUntrustedType())
+				.isEqualTo("org.springframework.util.ResizableByteArrayOutputStream");
+	}
+
+	private static RecordHeaders capacityHeaders(String type, String value) {
+		RecordHeaders recordHeaders = new RecordHeaders();
+		recordHeaders.add(new RecordHeader(DefaultKafkaHeaderMapper.JSON_TYPES,
+				("{\"buffer\":\"" + type + "\"}").getBytes(StandardCharsets.UTF_8)));
+		recordHeaders.add(new RecordHeader("buffer", value.getBytes(StandardCharsets.UTF_8)));
+		return recordHeaders;
+	}
+
 	private static RecordHeaders classHeaders(String type, String value) {
 		RecordHeaders recordHeaders = new RecordHeaders();
 		recordHeaders.add(new RecordHeader(DefaultKafkaHeaderMapper.JSON_TYPES,
