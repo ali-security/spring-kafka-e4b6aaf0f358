@@ -88,9 +88,10 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 	 * {@code InetAddress.getByName()}, which performs a DNS lookup, deserializing a
 	 * {@code java.lang.Class} loads (and, depending on the Jackson version, initializes)
 	 * the class named by the header value, which is not itself subject to the trusted
-	 * packages check, and deserializing a
+	 * packages check, deserializing a
 	 * {@code org.springframework.util.ResizableByteArrayOutputStream} from a number
-	 * allocates a buffer of that size.
+	 * allocates a buffer of that size, and constructing a {@code java.util.Timer}
+	 * starts a new thread.
 	 * Such headers are returned to the application as a {@link NonTrustedHeaderType}.
 	 */
 	private static final Set<String> UNTRUSTED_TYPES = new HashSet<>(Arrays.asList(
@@ -99,9 +100,17 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 					"java.net.Inet4Address",
 					"java.net.Inet6Address",
 					"java.net.InetSocketAddress",
+					"java.util.Timer",
 					"org.springframework.util.ConcurrentReferenceHashMap",
 					"org.springframework.util.ResizableByteArrayOutputStream"
 			));
+
+	/**
+	 * The maximum number of array dimensions in a trusted header type; the JVM does not
+	 * allow more than 255. Resolving a type with more dimensions than this is rejected
+	 * because it can exhaust the stack of the consumer thread.
+	 */
+	private static final int MAX_ARRAY_DIMENSIONS = 255;
 
 	private static final List<String> DEFAULT_TO_STRING_CLASSES = List.of(
 					"org.springframework.util.MimeType",
@@ -277,10 +286,11 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 	 * trusted: those whose construction has a network side effect
 	 * ({@code java.net.InetAddress}, {@code java.net.Inet4Address},
 	 * {@code java.net.Inet6Address} and {@code java.net.InetSocketAddress}, since
-	 * deserializing them performs a DNS lookup) and those whose construction allocates
+	 * deserializing them performs a DNS lookup), those whose construction allocates
 	 * memory sized by the header value
 	 * ({@code org.springframework.util.ConcurrentReferenceHashMap} and
-	 * {@code org.springframework.util.ResizableByteArrayOutputStream}). Such headers, and
+	 * {@code org.springframework.util.ResizableByteArrayOutputStream}), and
+	 * {@code java.util.Timer}, whose construction starts a new thread. Such headers, and
 	 * arrays of them, are always returned as a {@link NonTrustedHeaderType}.
 	 * <p>
 	 * Similarly, {@code java.lang.Class} is never trusted, even if {@code java.lang} or
@@ -459,23 +469,33 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 		String type = requestedType;
 		int start = 0;
 		int end = type.length();
+		int dimensions = 0;
 		// Reduce an array type name to its element type name, at any depth; ClassUtils.forName()
-		// resolves "[Lx;", "[[Lx;", "x[]" and nested combinations of these forms.
+		// resolves "[Lx;", "[[Lx;", "x[]" and nested combinations of these forms, recursing
+		// once per array dimension, so the array dimensions are counted as they are stripped.
 		boolean stripped = true;
 		while (stripped) {
 			stripped = false;
+			// Leading '[' characters (JVM notation)
 			while (start < end && type.charAt(start) == '[') {
 				start++;
+				dimensions++;
 				stripped = true;
 			}
+			// The "L...;" wrapper of an object element type in JVM notation
 			if (end - start > 1 && type.charAt(start) == 'L' && type.charAt(end - 1) == ';') {
 				start++;
 				end--;
 				stripped = true;
 			}
+			// Trailing "[]" pairs (source notation)
 			while (end - start > 1 && type.charAt(end - 2) == '[' && type.charAt(end - 1) == ']') {
 				end -= 2;
+				dimensions++;
 				stripped = true;
+			}
+			if (dimensions > MAX_ARRAY_DIMENSIONS) {
+				return false;
 			}
 		}
 		if (start > 0 || end < type.length()) {

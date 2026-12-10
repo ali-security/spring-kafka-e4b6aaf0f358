@@ -84,6 +84,7 @@ Subpackages are *not* trusted transitively; each must be registered explicitly.
 If you receive messages from untrusted sources, register only the specific packages you need.
 To trust all packages without restriction, use `mapper.addTrustedPackages("+++*+++")` — though this is not recommended with untrusted sources.
 Classes in a non-trusted package are returned to the application as a `NonTrustedHeaderType` value instead of being deserialized.
+Array types with more than 255 dimensions, the limit of the JVM, are never trusted and are returned the same way.
 
 [source, java]
 ----
@@ -99,6 +100,7 @@ A small set of types is never trusted, even when its package is trusted or `addT
 * `java.net.InetAddress`, `java.net.Inet4Address`, `java.net.Inet6Address`, and `java.net.InetSocketAddress`, because deserializing them performs a DNS lookup.
 * `java.lang.Class`, because its header value names another class, which would otherwise be loaded without being subject to the trusted packages check.
 * `org.springframework.util.ConcurrentReferenceHashMap` and `org.springframework.util.ResizableByteArrayOutputStream`, because deserializing them can allocate memory sized by the header value.
+* `java.util.Timer`, because constructing it starts a new thread.
 
 Headers of these types, and arrays of them, are always returned to the application as a `NonTrustedHeaderType`.
 If you need to convey a class in a header, send its name as a `String` (for example, `OrderEvent.class.getName()`) and resolve it in the consuming application against the classes you expect.
