@@ -18,6 +18,7 @@ package org.springframework.kafka.listener.adapter;
 
 import java.math.BigInteger;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 
@@ -33,6 +34,7 @@ import org.springframework.kafka.listener.TimestampedException;
 import org.springframework.kafka.retrytopic.RetryTopicHeaders;
 import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.lang.Nullable;
+import org.springframework.util.Assert;
 
 /**
  *
@@ -49,6 +51,12 @@ import org.springframework.lang.Nullable;
 public class KafkaBackoffAwareMessageListenerAdapter<K, V>
 		extends AbstractDelegatingMessageListenerAdapter<MessageListener<K, V>>
 		implements AcknowledgingConsumerAwareMessageListener<K, V> {
+
+	private static final long DEFAULT_MAX_BACKOFF_MS = Duration.ofDays(1).toMillis();
+
+	private static final long CLOCK_SKEW_TOLERANCE_MS = Duration.ofMinutes(1).toMillis();
+
+	private long maxBackoffMs = DEFAULT_MAX_BACKOFF_MS;
 
 	private final String listenerId;
 
@@ -87,6 +95,25 @@ public class KafkaBackoffAwareMessageListenerAdapter<K, V>
 		this(adapter, kafkaConsumerBackoffManager, listenerId, RetryTopicHeaders.DEFAULT_HEADER_BACKOFF_TIMESTAMP, clock);
 	}
 
+	/**
+	 * Set the longest back off configured for the topics this adapter consumes from.
+	 * A back off timestamp header further in the future than one day is honored only
+	 * when it is within this back off, plus a small tolerance for clock skew; otherwise
+	 * the header is ignored and the record is processed immediately. Back offs of one
+	 * day or less do not change the default limit of one day.
+	 * <p>The retry topic infrastructure calls this method with the delays configured
+	 * for the retry topics; it is not usually called by user code.
+	 * @param maxConfiguredBackOff the longest configured back off.
+	 */
+	public void setMaxConfiguredBackOff(Duration maxConfiguredBackOff) {
+		Assert.notNull(maxConfiguredBackOff, "'maxConfiguredBackOff' cannot be null");
+		Assert.isTrue(!maxConfiguredBackOff.isNegative(), "'maxConfiguredBackOff' cannot be negative");
+		long backOffMs = maxConfiguredBackOff.compareTo(Duration.ofMillis(Long.MAX_VALUE - CLOCK_SKEW_TOLERANCE_MS)) > 0
+				? Long.MAX_VALUE
+				: maxConfiguredBackOff.toMillis() + CLOCK_SKEW_TOLERANCE_MS;
+		this.maxBackoffMs = Math.max(DEFAULT_MAX_BACKOFF_MS, backOffMs);
+	}
+
 	@Override
 	public void onMessage(ConsumerRecord<K, V> consumerRecord, @Nullable Acknowledgment acknowledgment,
 								@Nullable Consumer<?, ?> consumer) {
@@ -120,9 +147,20 @@ public class KafkaBackoffAwareMessageListenerAdapter<K, V>
 	private Optional<Long> maybeGetBackoffTimestamp(ConsumerRecord<K, V> data) {
 		return Optional
 				.ofNullable(data.headers().lastHeader(this.backoffTimestampHeader))
-				.map(timestampHeader -> new BigInteger(timestampHeader.value()).longValue());
+				.map(timestampHeader -> new BigInteger(timestampHeader.value()).longValue())
+				.filter(ts -> isWithinMaxBackoff(data, ts));
 	}
 
+	private boolean isWithinMaxBackoff(ConsumerRecord<K, V> data, long backoffTimestamp) {
+		long pauseMs = backoffTimestamp - Instant.now(this.clock).toEpochMilli();
+		if (pauseMs <= this.maxBackoffMs) {
+			return true;
+		}
+		this.logger.warn(() -> String.format("Ignoring the %s header of the record from %s-%d@%d: it requests a pause "
+						+ "of %d ms, which exceeds the maximum of %d ms; the record is processed immediately",
+				this.backoffTimestampHeader, data.topic(), data.partition(), data.offset(), pauseMs, this.maxBackoffMs));
+		return false;
+	}
 
 	/*
 	 * Since the container uses the delegate's type to determine which method to call, we
